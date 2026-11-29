@@ -1,16 +1,48 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ModuleRef } from '@nestjs/core';
+import { SettingsService } from '../settings/settings.service'; // adjust path if yours differs
 import { Resend } from 'resend';
 
 @Injectable()
-export class NotificationsService {
+export class NotificationsService implements OnModuleInit {
   private readonly resend: Resend;
   private readonly from: string;
   private readonly logger = new Logger(NotificationsService.name);
 
-  constructor(private readonly config: ConfigService) {
+  // Cached branding (bank name + uploaded logo) used in every email header.
+  // Emails are built synchronously, so we keep a cache and refresh it in the background.
+  private branding: { bankName: string; logoUrl: string | null } = { bankName: 'Securesphere', logoUrl: null };
+  private brandingLoadedAt = 0;
+
+  constructor(
+    private readonly config: ConfigService,
+    private readonly moduleRef: ModuleRef, // lazy lookup of SettingsService — no module wiring needed
+  ) {
     this.resend = new Resend(this.config.get('RESEND_API_KEY'));
     this.from   = `${config.get('APP_NAME', 'Securesphere')} <${config.get('RESEND_FROM_EMAIL')}>`;
+  }
+
+  // Load branding once at startup so the very first email already has the logo
+  async onModuleInit() {
+    await this.refreshBranding();
+  }
+
+  private async refreshBranding(): Promise<void> {
+    try {
+      const settings = this.moduleRef.get(SettingsService, { strict: false });
+      const cfg: any = await settings.getConfig();
+      const url: string = cfg?.logoUrl || '';
+      this.branding = {
+        bankName: cfg?.bankName || 'Securesphere',
+        // Email clients need an absolute public URL (Cloudinary URLs are)
+        logoUrl:  /^https?:\/\//i.test(url) ? url : null,
+      };
+    } catch (e: any) {
+      this.logger.warn(`Branding lookup failed — keeping previous values: ${e?.message}`);
+    } finally {
+      this.brandingLoadedAt = Date.now();
+    }
   }
 
   // ── OTP Email ─────────────────────────────────────────────────
@@ -406,6 +438,15 @@ export class NotificationsService {
   }
 
   private emailWrapper(content: string): string {
+    // Refresh the cached branding in the background if it is older than 60s,
+    // so a logo changed in admin Settings shows up in emails within a minute.
+    if (Date.now() - this.brandingLoadedAt > 60_000) void this.refreshBranding();
+
+    const name = this.branding.bankName.replace(/[&<>"]/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' } as any)[c]);
+    // Logo sits on a white rounded tile so dark logos stay visible on the navy header
+    const logo = this.branding.logoUrl
+      ? `<img src="${this.branding.logoUrl}" alt="${name}" height="40" style="display:block;height:40px;max-width:140px;background:#ffffff;border-radius:8px;padding:4px;margin-right:12px"/>`
+      : `<span style="font-size:28px;margin-right:12px">🏦</span>`;
     return `
       <!DOCTYPE html>
       <html>
@@ -414,10 +455,10 @@ export class NotificationsService {
           <!-- Header -->
           <div style="background:linear-gradient(135deg,#0a2342 0%,#1e40af 100%);padding:28px 32px;border-radius:12px 12px 0 0">
             <div style="display:flex;align-items:center">
-              <span style="font-size:28px;margin-right:12px">🏦</span>
+              ${logo}
               <div>
-                <span style="color:#fff;font-size:22px;font-weight:800;letter-spacing:1px">Securesphere</span><br/>
-                <span style="color:#93c5fd;font-size:11px;letter-spacing:2px">MEMBER FDIC · EST. 2024</span>
+                <span style="color:#fff;font-size:22px;font-weight:800;letter-spacing:1px">${name}</span><br/>
+                <span style="color:#93c5fd;font-size:11px;letter-spacing:2px">MEMBER FDIC · EST. 2004</span>
               </div>
             </div>
           </div>
