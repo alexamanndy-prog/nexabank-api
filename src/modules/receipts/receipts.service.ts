@@ -1,13 +1,19 @@
 import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
 import { v2 as cloudinary, UploadApiErrorResponse, UploadApiResponse } from 'cloudinary';
 import { ConfigService } from '@nestjs/config';
+import { ModuleRef } from '@nestjs/core';
+import { SettingsService } from '../settings/settings.service'; // adjust path if yours differs
 import { Readable } from 'stream';
 
 @Injectable()
 export class ReceiptsService {
   private readonly logger = new Logger(ReceiptsService.name);
 
-  constructor(private readonly config: ConfigService) {
+  // ModuleRef lets us look up SettingsService lazily, so no module/import wiring changes are needed.
+  constructor(
+    private readonly config: ConfigService,
+    private readonly moduleRef: ModuleRef,
+  ) {
     cloudinary.config({
       cloud_name: this.config.get('CLOUDINARY_CLOUD_NAME'),
       api_key:    this.config.get('CLOUDINARY_API_KEY'),
@@ -22,12 +28,31 @@ export class ReceiptsService {
     const tz  = this.resolveTimezone(userTimezone);
     this.logger.log(`[RECEIPTS] Generating receipt for ${ref} — timezone: ${tz}`);
 
-    const html   = this.buildHtmlReceipt(transaction, tz);
+    const branding = await this.getBranding();
+    const html   = this.buildHtmlReceipt(transaction, tz, branding);
     const buffer = Buffer.from(html, 'utf-8');
     this.logger.log(`[RECEIPTS] HTML built for ${ref} — ${buffer.length} bytes, tz: ${tz}`);
 
     const url = await this.uploadToCloudinary(buffer, ref);
     return url;
+  }
+
+  // Reads the bank name + uploaded logo from Site Settings.
+  // Falls back to the defaults if settings can't be read, so receipts never fail because of branding.
+  private async getBranding(): Promise<{ bankName: string; logoUrl: string | null }> {
+    try {
+      const settings = this.moduleRef.get(SettingsService, { strict: false });
+      const cfg: any = await settings.getConfig();
+      const url: string = cfg?.logoUrl || '';
+      return {
+        bankName: cfg?.bankName || 'Securesphere',
+        // Only absolute (Cloudinary) URLs work inside a standalone HTML receipt
+        logoUrl:  /^https?:\/\//i.test(url) ? url : null,
+      };
+    } catch (e: any) {
+      this.logger.warn(`[RECEIPTS] Branding lookup failed — using defaults: ${e?.message}`);
+      return { bankName: 'Securesphere', logoUrl: null };
+    }
   }
 
   // Validate the timezone string — fall back to UTC if invalid
@@ -43,7 +68,17 @@ export class ReceiptsService {
     }
   }
 
-  private buildHtmlReceipt(tx: any, userTimezone: string): string {
+  private buildHtmlReceipt(
+    tx: any,
+    userTimezone: string,
+    branding: { bankName: string; logoUrl: string | null },
+  ): string {
+    // Escape the bank name before putting it in HTML
+    const bankName = branding.bankName.replace(/[&<>"]/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' } as any)[c]);
+    // Uploaded logo sits on a white rounded tile so dark logos stay visible on the navy header
+    const logoHtml = branding.logoUrl
+      ? `<img src="${branding.logoUrl}" alt="${bankName}" style="height:46px;max-width:140px;object-fit:contain;background:#fff;border-radius:10px;padding:4px;flex-shrink:0"/>`
+      : `<div class="logo">${bankName.charAt(0).toUpperCase()}</div>`;
     const ref  = tx?.referenceNumber ?? '—';
     const safe = (v: any, fallback = '—'): string =>
       (v !== null && v !== undefined && String(v).trim() !== '') ? String(v) : fallback;
@@ -154,7 +189,7 @@ export class ReceiptsService {
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Securesphere Receipt — ${ref}</title>
+<title>${bankName} Receipt — ${ref}</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{font-family:-apple-system,'Helvetica Neue',Arial,sans-serif;background:#f1f5f9;color:#0f172a;padding:32px 16px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
@@ -185,9 +220,9 @@ export class ReceiptsService {
 <div class="wrapper">
   <div class="header">
     <div class="header-row">
-      <div class="logo">N</div>
+      ${logoHtml}
       <div>
-        <div class="bank-name">Securesphere</div>
+        <div class="bank-name">${bankName}</div>
         <div class="bank-sub">MEMBER FDIC &nbsp;·&nbsp; EQUAL HOUSING LENDER</div>
       </div>
     </div>
@@ -207,10 +242,10 @@ export class ReceiptsService {
     <table>${rowsHtml}</table>
   </div>
   <div class="footer">
-    <p>This is an official auto-generated receipt from Securesphere.</p>
-    <p>Securesphere, N.A. &nbsp;·&nbsp; 1 Financial Plaza, New York, NY 10005</p>
+    <p>This is an official auto-generated receipt from ${bankName}.</p>
+    <p>${bankName}, N.A. &nbsp;·&nbsp; 1 Financial Plaza, New York, NY 10005</p>
     <p>support@Securesphere.com &nbsp;·&nbsp; 1-800-Securesphere</p>
-    <p>© ${new Date().getFullYear()} Securesphere. All rights reserved.</p>
+    <p>© ${new Date().getFullYear()} ${bankName}. All rights reserved.</p>
     <button class="print-btn" onclick="window.print()">🖨 Print / Save as PDF</button>
   </div>
 </div>
