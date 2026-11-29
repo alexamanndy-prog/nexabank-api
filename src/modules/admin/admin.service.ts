@@ -1,11 +1,13 @@
 import {
   Injectable, NotFoundException, BadRequestException,
-  ForbiddenException, Logger,
+  ForbiddenException, Logger, InternalServerErrorException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcryptjs';
 import { ConfigService } from '@nestjs/config';
+import { v2 as cloudinary, UploadApiErrorResponse, UploadApiResponse } from 'cloudinary';
+import { Readable } from 'stream';
    
 import { User, UserDocument, UserStatus, UserRole, CreditRating } from '../users/schemas/user.schema';
 import { Account, AccountDocument, AccountStatus, AccountType } from '../accounts/schemas/account.schema';
@@ -50,7 +52,13 @@ export class AdminService {
     private readonly notificationsService: NotificationsService,
     private readonly receiptsService:      ReceiptsService,
     private readonly config:               ConfigService,        
-  ) {}
+  ) {
+    cloudinary.config({
+      cloud_name: this.config.get('CLOUDINARY_CLOUD_NAME'),
+      api_key:    this.config.get('CLOUDINARY_API_KEY'),
+      api_secret: this.config.get('CLOUDINARY_API_SECRET'),
+    });
+  }
 
   // ══════════════════════════════════════════════════════════════
   // DASHBOARD
@@ -274,6 +282,59 @@ export class AdminService {
     await this.userModel.findByIdAndUpdate(userId, { creditScore: score, creditRating: rating });
     await this.log(admin, 'UPDATE_CREDIT_SCORE', 'user', user._id as Types.ObjectId, before, { creditScore: score, creditRating: rating });
     return { message: 'Credit score updated', creditScore: score, creditRating: rating };
+  }
+
+  // ── Profile picture (admin sets it on behalf of a user) ────────────────────
+  async setUserProfilePicture(userId: string, file: Express.Multer.File, admin: UserDocument) {
+    const user = await this.userModel.findById(userId);
+    if (!user) throw new NotFoundException('User not found');
+
+    // Remove the previous picture from Cloudinary
+    if (user.profilePicturePublicId) {
+      await cloudinary.uploader.destroy(user.profilePicturePublicId).catch(() => null);
+    }
+
+    const [url, publicId] = await this.uploadProfileToCloudinary(file, `Securesphere/profiles/${userId}`);
+    await this.userModel.findByIdAndUpdate(userId, { profilePictureUrl: url, profilePicturePublicId: publicId });
+
+    await this.log(admin, 'SET_PROFILE_PICTURE', 'user', user._id as Types.ObjectId,
+      { profilePictureUrl: user.profilePictureUrl }, { profilePictureUrl: url });
+    return { profilePictureUrl: url };
+  }
+
+  async removeUserProfilePicture(userId: string, admin: UserDocument) {
+    const user = await this.userModel.findById(userId);
+    if (!user) throw new NotFoundException('User not found');
+
+    if (user.profilePicturePublicId) {
+      await cloudinary.uploader.destroy(user.profilePicturePublicId).catch(() => null);
+    }
+    await this.userModel.findByIdAndUpdate(userId, { $unset: { profilePictureUrl: '', profilePicturePublicId: '' } });
+
+    await this.log(admin, 'REMOVE_PROFILE_PICTURE', 'user', user._id as Types.ObjectId,
+      { profilePictureUrl: user.profilePictureUrl }, { profilePictureUrl: null });
+    return { message: 'Profile picture removed' };
+  }
+
+  private uploadProfileToCloudinary(file: Express.Multer.File, publicId: string): Promise<[string, string]> {
+    return new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream(
+        {
+          folder:         'Securesphere',
+          public_id:      publicId,
+          resource_type:  'image',
+          overwrite:      true,
+          invalidate:     true,
+          transformation: [{ width: 400, height: 400, crop: 'fill', gravity: 'face' }],
+        },
+        (err: UploadApiErrorResponse | undefined, result: UploadApiResponse | undefined) => {
+          if (err)     return reject(err);
+          if (!result) return reject(new InternalServerErrorException('Cloudinary upload failed'));
+          resolve([result.secure_url, result.public_id]);
+        },
+      );
+      Readable.from(file.buffer).pipe(stream);
+    });
   }
 
   // ══════════════════════════════════════════════════════════════

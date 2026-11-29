@@ -1,8 +1,9 @@
 import {
   Controller, Get, Post, Put, Patch, Delete,
   Body, Param, Query, UseGuards, HttpCode, HttpStatus, Ip,
-  Injectable,
+  Injectable, UseInterceptors, UploadedFile, BadRequestException,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth/jwt-auth.guard';
 import { AdminGuard } from './guards/admin.guard';
@@ -83,6 +84,36 @@ export class AdminController {
     @CurrentUser() admin: userSchema.UserDocument,
   ) {
     return this.adminService.updateUserCreditScore(id, body.score, body.rating, admin);
+  }
+
+  @Post('users/:id/profile-picture')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Upload / replace a user profile picture (admin)' })
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+      fileFilter: (_req, file, cb) => {
+        if (!file.mimetype.match(/\/(jpg|jpeg|png|webp)$/)) {
+          return cb(new BadRequestException('Only JPG, PNG or WEBP images are allowed'), false);
+        }
+        cb(null, true);
+      },
+    }),
+  )
+  setProfilePicture(
+    @Param('id') id: string,
+    @UploadedFile() file: Express.Multer.File,
+    @CurrentUser() admin: userSchema.UserDocument,
+  ) {
+    if (!file) throw new BadRequestException('Image file is required');
+    return this.adminService.setUserProfilePicture(id, file, admin);
+  }
+
+  @Delete('users/:id/profile-picture')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Remove a user profile picture (admin)' })
+  removeProfilePicture(@Param('id') id: string, @CurrentUser() admin: userSchema.UserDocument) {
+    return this.adminService.removeUserProfilePicture(id, admin);
   }
 
   // ── Accounts ──────────────────────────────────────────────────

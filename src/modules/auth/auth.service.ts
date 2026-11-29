@@ -118,7 +118,7 @@ export class AuthService {
   // ── Validate (used by LocalStrategy) ─────────────────────────
   async validateUser(username: string, password: string): Promise<UserDocument> {
     const user = await this.userModel
-      .findOne({ $or: [{ username: username.toLowerCase() }, { email: username.toLowerCase() }] })
+      .findOne({ username: username.trim().toLowerCase() })
       .select('+passwordHash +securityPinHash');
 
     if (!user) throw new UnauthorizedException('Invalid username or password');
